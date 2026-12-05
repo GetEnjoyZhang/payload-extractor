@@ -8,6 +8,7 @@ import sha256 from "../vendor/sha256.js";
 var $ = function (id) { return document.getElementById(id); };
 var state = {
   zip: null, entries: [], mf: null, payloadEntry: null, url: "",
+  finalUrl: "", // 代理跟随 302 后的最终地址（X-Final-Url），用于显示真实文件名
   mode: "none", query: "", imgOnly: false,
   busy: false, cancel: false, rows: [], states: {}, lastNotify: 0
 };
@@ -17,9 +18,55 @@ var MAX_MEMORY_SINK = 512 * 1024 * 1024; // 超过则必须走系统保存对话
 // ---------- Range 客户端：直连失败自动走代理 ----------
 function getProxy() { return (localStorage.getItem("proxy") || "").trim(); }
 
-function fetchDirect(url, start, endIncl) {
-  return fetch(url, { headers: { Range: "bytes=" + start + "-" + endIncl } }).then(function (r) {
-    if (r.status !== 206 && r.status !== 200) throw new Error("HTTP " + r.status);
+// 有些服务器（如魅族）的 CORS 只放行 Content-Length，不暴露 Content-Range，
+// 导致拿不到文件总大小。此时用 HEAD 的 Content-Length 补一次（浏览器可直接读取）。
+// 另外七牛等 CDN 会按 IP 限流（约 1 次/秒），触发 429 后自动放慢并重试。
+var sizeCache = {};
+var throttle = { until: 0 };
+
+function waitTurn() {
+  var d = throttle.until - Date.now();
+  return d > 0 ? new Promise(function (res) { setTimeout(res, d); }) : Promise.resolve();
+}
+
+function backoff(attempt) {
+  throttle.until = Date.now() + 1200;
+  return new Promise(function (res) { setTimeout(res, 1200 * attempt); });
+}
+
+function headTotal(url, attempt) {
+  attempt = attempt || 0;
+  if (sizeCache[url]) return Promise.resolve(sizeCache[url]);
+  return waitTurn().then(function () {
+    return fetch(url, { method: "HEAD" });
+  }).then(function (r) {
+    if (r.status === 429 || r.status === 503) {
+      if (attempt >= 3) return null;
+      return backoff(attempt + 1).then(function () { return headTotal(url, attempt + 1); });
+    }
+    var n = parseInt(r.headers.get("content-length") || "", 10);
+    if (n > 0) sizeCache[url] = n;
+    return n > 0 ? n : null;
+  }).catch(function () {
+    // 同上：限流的 429 可能不带 CORS 头，重试几次再判定为不可跨域
+    if (attempt >= 2) return null;
+    return backoff(attempt + 1).then(function () { return headTotal(url, attempt + 1); });
+  });
+}
+
+function rangeOnce(u, start, endIncl, prefix) {
+  return waitTurn().then(function () {
+    return fetch(u, { headers: { Range: "bytes=" + start + "-" + endIncl } });
+  }).then(function (r) {
+    if (r.status === 429 || r.status === 503) {
+      var e = new Error("服务器限流(HTTP " + r.status + ")");
+      e.retryable = true; e.status = r.status;
+      throw e;
+    }
+    if (r.status !== 206 && r.status !== 200) throw new Error((prefix || "") + "HTTP " + r.status);
+    // 代理自己跟随了 302 时（比如魅族官网的下载入口短链），最终地址只在响应头里
+    var fin = r.headers.get("x-final-url");
+    if (fin) { try { state.finalUrl = decodeURIComponent(fin); } catch (e) { /* 保持原值 */ } }
     var cr = r.headers.get("content-range");
     var total = null;
     if (cr) { var m = /\/(\d+)\s*$/.exec(cr); if (m) total = parseInt(m[1]); }
@@ -27,15 +74,42 @@ function fetchDirect(url, start, endIncl) {
   });
 }
 
+function withRetry(u, start, endIncl, prefix, headUrl, attempt) {
+  attempt = attempt || 0;
+  return rangeOnce(u, start, endIncl, prefix).catch(function (e) {
+    if (e.retryable && attempt < 4) {
+      return backoff(attempt + 1).then(function () {
+        return withRetry(u, start, endIncl, prefix, headUrl, attempt + 1);
+      });
+    }
+    if (e.retryable) throw new Error("服务器限流(HTTP " + e.status + ")，同一网络请求过于频繁，请稍后重试");
+    // 限流响应（429）常不带 CORS 头，浏览器只能看到 TypeError。
+    // 用 HEAD 判断该地址是否允许跨域：能拿到大小说明只是限流，再重试。
+    var isNetErr = (e && (e.name === "TypeError" || /Failed to fetch|NetworkError/i.test(e.message || "")));
+    if (isNetErr && attempt < 4) {
+      return headTotal(headUrl || u).then(function (t) {
+        if (t == null) throw e;
+        return backoff(attempt + 1).then(function () {
+          return withRetry(u, start, endIncl, prefix, headUrl, attempt + 1);
+        });
+      });
+    }
+    throw e;
+  });
+}
+
+function fetchDirect(url, start, endIncl) {
+  return withRetry(url, start, endIncl, "", url).then(function (res) {
+    if (res.total != null) return res;
+    return headTotal(url).then(function (t) { return { buf: res.buf, total: t }; });
+  });
+}
+
 function fetchViaProxy(proxy, url, start, endIncl) {
-  return fetch(proxy + "?u=" + encodeURIComponent(url), {
-    headers: { Range: "bytes=" + start + "-" + endIncl }
-  }).then(function (r) {
-    if (r.status !== 206) throw new Error("代理返回 HTTP " + r.status);
-    var cr = r.headers.get("content-range");
-    var total = null;
-    if (cr) { var m = /\/(\d+)\s*$/.exec(cr); if (m) total = parseInt(m[1]); }
-    return r.arrayBuffer().then(function (ab) { return { buf: new Uint8Array(ab), total: total }; });
+  var pu = proxy + "?u=" + encodeURIComponent(url);
+  return withRetry(pu, start, endIncl, "代理返回 ", pu).then(function (r) {
+    if (r.total != null) return r;
+    return headTotal(pu).then(function (t) { return { buf: r.buf, total: t }; });
   });
 }
 
@@ -330,24 +404,61 @@ function busyGuard() {
   return false;
 }
 
+// ---------- OPPO/一加 ColorOS 16 动态下载链接换址 ----------
+// 新版 link 形如 component-ota-*.allawntech.com/downloadCheck?c=..&p=..&g=..&id=..&s=..
+// 接口返回 JSON（body 内含真实 zip 直链）；动态链接 10~30 分钟过期且绑定设备
+var DYN_HOST = /allawntech|allawnfs|allawnos|coloros/i;
+var DYN_PATH = /\/(downloadCheck|download)\?/;
+function findZipUrl(o) {
+  if (typeof o === "string") return (/\.zip$/i.test(o) || /\.zip\?/.test(o)) ? o : null;
+  if (o && typeof o === "object") { for (var k in o) { var r = findZipUrl(o[k]); if (r) return r; } }
+  return null;
+}
+function fetchTextDyn(url) {
+  return fetch(url).then(function (r) { return r.text(); }).catch(function (e) {
+    var proxy = getProxy();
+    if (proxy) return fetch(proxy + "?u=" + encodeURIComponent(url)).then(function (r) { return r.text(); });
+    throw e;
+  });
+}
+function maybeResolveDynamic(url) {
+  if (!DYN_HOST.test(url) || !DYN_PATH.test(url)) return Promise.resolve(url);
+  status("检测到 OPPO/一加动态链接，换取真实下载地址…（动态链接 10~30 分钟过期，需刚生成的）");
+  return fetchTextDyn(url).then(function (t) {
+    var j = null;
+    try { j = JSON.parse(t); } catch (e) { return url; } // 非 JSON（可能直接下载 zip），交给 ZIP 解析
+    if (j && (j.errMsg === "0" || j.responseCode === 0) && j.body) {
+      var real = findZipUrl(j.body);
+      if (real) return real;
+    }
+    var code = j ? (j.errMsg != null ? j.errMsg : j.responseCode) : "?";
+    throw new Error("动态链接无效（服务端返回 " + code + "）：ColorOS 新动态链接约 10~30 分钟过期且绑定生成设备，请在手机生成新链接后立刻粘贴解析。");
+  });
+}
+
 $("parseBtn").onclick = function () {
   if (busyGuard()) return;
   var url = $("url").value.trim();
   if (url.indexOf("http://") !== 0 && url.indexOf("https://") !== 0) { status("请输入有效的 http/https 链接"); return; }
   state.busy = true;
+  state.finalUrl = "";
   $("parseBtn").disabled = true; $("parseBtn").textContent = "解析中…";
   status("正在解析远程 ZIP 中央目录…");
-  var z = new remotezip.RemoteZip(url, getRange);
-  z.open().then(function () {
-    state.zip = z; state.entries = z.entries; state.url = url;
-    $("infoCard").hidden = false; $("listHead").hidden = false; $("searchRow").hidden = false;
-    $("infoSize").textContent = mb(z.totalSize);
-    $("infoEntries").textContent = String(z.entries.length);
-    $("infoName").textContent = url.split("?")[0].split("/").pop();
-    $("infoDevice").textContent = "—";
-    state.mode = "entries";
-    refreshRows();
-    status("共 " + z.entries.length + " 个条目");
+  maybeResolveDynamic(url).then(function (realUrl) {
+    url = realUrl;
+    var z = new remotezip.RemoteZip(url, getRange);
+    return z.open().then(function () {
+      state.zip = z; state.entries = z.entries; state.url = url;
+      $("infoCard").hidden = false; $("listHead").hidden = false; $("searchRow").hidden = false;
+      $("infoSize").textContent = mb(z.totalSize);
+      $("infoEntries").textContent = String(z.entries.length);
+      // 短链接解析出的是 download 这类入口名，代理带回最终地址时优先用它的文件名
+      $("infoName").textContent = (state.finalUrl || url).split("?")[0].split("/").pop() || url;
+      $("infoDevice").textContent = "—";
+      state.mode = "entries";
+      refreshRows();
+      status("共 " + z.entries.length + " 个条目");
+    });
   }).catch(function (e) {
     status("解析失败：" + e.message);
   }).then(function () {
@@ -355,7 +466,7 @@ $("parseBtn").onclick = function () {
     $("parseBtn").disabled = false; $("parseBtn").textContent = "解析";
     // busy 释放后再自动解析 payload（否则被守卫拦掉）
     var hasPayload = state.entries.some(function (e) { return /payload\.bin$/.test(e.name); });
-    if (hasPayload) parsePayload();
+    if (hasPayload) parsePayload(); else refreshRows();
   });
 };
 
@@ -373,7 +484,7 @@ function parsePayload() {
       status("manifest 解析成功：" + mf.partitions.length + " 个分区");
     })
     .catch(function (e) { status("payload 解析失败：" + e.message); })
-    .then(function () { state.busy = false; });
+    .then(function () { state.busy = false; refreshRows(); });
 }
 
 $("backBtn").onclick = function () { $("backBtn").hidden = true; state.mode = "entries"; refreshRows(); };
@@ -426,6 +537,22 @@ $("extractAll").onclick = function () {
 
 $("proxyUrl").value = getProxy();
 $("proxyUrl").oninput = function (e) { localStorage.setItem("proxy", e.target.value.trim()); };
+
+// 代理设置：内置 Cloudflare Worker 代码 + 一键复制
+(function () {
+  var src = document.getElementById("workerCodeSrc");
+  var ta = $("workerCode");
+  if (!ta || !src) return;
+  ta.value = src.textContent.trim().replace(/^\s*\n/, "");
+  $("copyWorker").onclick = function () {
+    function done() { $("copyWorker").textContent = "已复制 ✓"; setTimeout(function () { $("copyWorker").textContent = "复制 Worker 代码"; }, 1600); }
+    if (navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(ta.value).then(done, function () { fallback(); });
+    else fallback();
+    function fallback() { ta.focus(); ta.select(); try { document.execCommand("copy"); } catch (e) {} done(); }
+  };
+})();
+
 
 // 保存位置策略提示
 if (!window.showSaveFilePicker) status("提示：当前浏览器不支持流式保存，超过 1GB 的镜像无法下载，建议 Chrome/Edge");

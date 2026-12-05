@@ -143,13 +143,25 @@ private fun zipOf(entries: Map<String, ByteArray>, deflate: Boolean): ByteArray 
     return bos.toByteArray()
 }
 
-// ---------- 本地 HTTP Range 服务器 ----------
-private fun serve(data: ByteArray): String {
+private val servers = ArrayList<HttpServer>()
+
+// ---------- 本地 HTTP Range 服务器（requireReferer=true 时模拟防盗链：空 Referer 返回 403） ----------
+private fun serve(
+    data: ByteArray,
+    requireReferer: Boolean = false,
+    seen: java.util.concurrent.CopyOnWriteArrayList<String?>? = null
+): String {
     val s = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    servers.add(s)
     s.createContext("/") { ex ->
         try {
+            val referer = ex.requestHeaders.getFirst("Referer")
+            seen?.add(referer)
             val range = ex.requestHeaders.getFirst("Range")
-            if (range != null && range.startsWith("bytes=")) {
+            if (requireReferer && referer.isNullOrEmpty()) {
+                ex.responseHeaders.add("X-Error-Info", "EmptyReferer")
+                ex.sendResponseHeaders(403, -1)
+            } else if (range != null && range.startsWith("bytes=")) {
                 val m = Regex("bytes=(\\d+)-(\\d*)").find(range)!!
                 val start = m.groupValues[1].toLong()
                 val end = if (m.groupValues[2].isEmpty()) data.size - 1L
@@ -294,11 +306,127 @@ fun main(args: Array<String>) {
         p("  ✓ ZSTD 分区重建内容正确")
     }
 
+    // ---- 测试8: 本地 zip 文件解包（FileRangeSource，stored 与 deflated 两条路径）----
+    p("[T8] 本地 zip 文件解包 (FileRangeSource)")
+    run {
+        for (deflate in listOf(false, true)) {
+            val f = java.io.File("build_t8.zip")
+            f.writeBytes(zipOf(mapOf("payload.bin" to payload), deflate))
+            val fis = java.io.FileInputStream(f)
+            val z = RemoteZip.of(
+                "local.zip",
+                com.zcode.payloadextractor.core.FileRangeSource(fis.channel, f.length()) { fis.close() }
+            )
+            try {
+                z.open()
+                check(z.totalSize == f.length()) { "本地文件大小不符" }
+                val e = z.listEntries().first { it.name == "payload.bin" }
+                check(e.randomAccess == !deflate) { "压缩方式识别错误" }
+                val mf = PayloadReader.parse { off, len -> z.readEntryBytes(e, off, len) }
+                val out = java.io.File("build_t8_boot.img")
+                val sink = com.zcode.payloadextractor.core.OutputImage.of(out)
+                Extractor.extractPartition(z, e, mf, mf.partitions[0], sink, { _, _, _ -> })
+                sink.close()
+                verifyBoot(out.readBytes())
+                out.delete()
+            } finally {
+                z.close()
+                f.delete()
+            }
+        }
+        p("  ✓ stored / deflate 两种本地 zip 都解包正确")
+    }
+
+    // ---- 测试9: 本地裸 payload.bin（不在 zip 里），以及既不是 zip 也不是 payload 的文件 ----
+    p("[T9] 本地裸 payload.bin 文件")
+    run {
+        val f = java.io.File("build_t9_payload.bin")
+        f.writeBytes(payload)
+        val fis = java.io.FileInputStream(f)
+        val z = RemoteZip.of(
+            "payload.bin",
+            com.zcode.payloadextractor.core.FileRangeSource(fis.channel, f.length()) { fis.close() }
+        )
+        try {
+            z.open() // 找不到 zip 目录 -> 自动按裸 payload 处理
+            val e = z.listEntries().single()
+            check(e.name == "payload.bin" && e.usize == payload.size.toLong()) { "裸 payload 条目不对" }
+            check(z.dataOffset(e) == 0L) { "裸 payload 数据偏移应为 0" }
+            val mf = PayloadReader.parse { off, len -> z.readEntryBytes(e, off, len) }
+            val out = java.io.File("build_t9_boot.img")
+            val sink = com.zcode.payloadextractor.core.OutputImage.of(out)
+            Extractor.extractPartition(z, e, mf, mf.partitions[0], sink, { _, _, _ -> })
+            sink.close()
+            verifyBoot(out.readBytes())
+            out.delete()
+        } finally {
+            z.close()
+            f.delete()
+        }
+        val g = java.io.File("build_t9_junk.bin")
+        g.writeBytes(ByteArray(100) { 7 })
+        val fis2 = java.io.FileInputStream(g)
+        val z2 = RemoteZip.of("junk.bin", com.zcode.payloadextractor.core.FileRangeSource(fis2.channel, g.length()) { fis2.close() })
+        try {
+            z2.open()
+            throw AssertionError("既不是 zip 也不是 payload 的文件应当报错")
+        } catch (ex: java.io.IOException) {
+            check(ex.message!!.contains("不是 zip")) { "报错信息不符: ${ex.message}" }
+            p("  ✓ 裸 payload.bin 识别并解包正确；无关文件明确报错: ${ex.message}")
+        } finally {
+            z2.close()
+            g.delete()
+        }
+    }
+
+    // ---- 测试10: 防盗链服务器（魅族固件 CDN：空 Referer 一律 403）----
+    p("[T10] 防盗链: 空 Referer 被拒后自动补 Referer 重试")
+    run {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String?>()
+        val guarded = serve(zipOf(mapOf("payload.bin" to payload), deflate = false), requireReferer = true, seen = seen)
+        val z = RemoteZip(guarded)
+        z.open()
+        val e = z.listEntries().first { it.name == "payload.bin" }
+        val mf = PayloadReader.parse { off, len -> z.readEntryBytes(e, off, len) }
+        val out = java.io.File("build_t10_boot.img")
+        val sink = com.zcode.payloadextractor.core.OutputImage.of(out)
+        Extractor.extractPartition(z, e, mf, mf.partitions[0], sink, { _, _, _ -> })
+        sink.close()
+        verifyBoot(out.readBytes())
+        out.delete()
+        check(seen.first() == null) { "第一次请求不应带 Referer" }
+        val expectedReferer = "http://127.0.0.1:${guarded.substringAfterLast(':').substringBefore('/')}/"
+        check(seen.drop(1).all { it == expectedReferer }) { "后续请求应带同源 Referer: $seen" }
+        p("  ✓ 首次 403 后补同源 Referer，共 ${seen.size} 次请求全部通过")
+
+        // 始终 403 的服务器: 报错要说明白
+        val denied = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        denied.createContext("/") { ex ->
+            try { ex.sendResponseHeaders(403, -1) } catch (_: Exception) {} finally { ex.close() }
+        }
+        denied.executor = Executors.newFixedThreadPool(2) { r -> Thread(r).apply { isDaemon = true } }
+        denied.start()
+        try {
+            val z3 = RemoteZip("http://127.0.0.1:${denied.address.port}/ota.zip")
+            try {
+                z3.open()
+                throw AssertionError("始终 403 应当报错")
+            } catch (ex: java.io.IOException) {
+                check(ex.message!!.contains("拒绝访问")) { "报错信息不符: ${ex.message}" }
+                p("  ✓ 始终 403 时报错明确: ${ex.message}")
+            }
+        } finally {
+            denied.stop(0)
+        }
+    }
+
     // ---- 测试7: OPPO/一加动态链接换址 ----
     p("[T7] DynamicUrl 动态链接换址")
     run {
         check(DynamicUrl.isDynamic("https://component-ota-cn.allawntech.com/downloadCheck?c=1&p=2&g=3&s=4")) { "isDynamic 应识别" }
         check(!DynamicUrl.isDynamic("https://example.com/downloadCheck?c=1")) { "非 OPPO 域名不应识别" }
+        check(DynamicUrl.isDynamic("https://www.flyme.com/zh/download?key=abc")) { "魅族官网下载入口链接应识别" }
+        check(!DynamicUrl.isDynamic("https://firmware-res.flyme.com/Firmware/x/update.zip")) { "魅族 zip 直链不应识别为动态链接" }
         // 用户实际反馈的已过期链接: 应报明确的失效错误(2306)而不是含糊失败
         val expired = "https://component-ota-cn.allawntech.com/downloadCheck?c=8e3af519d9b021799ec4a35590a19ff7&p=a6c78fdd375d888b39ce89f94b9764359477f5b41b3554f282bb03bd9f7c5897efe9628ae42d3575b96dd3282179&d=e181cd82745f88956e8098ec0182623bca30a2a51b7b03ead6e04ce9ca7400d5b4e921c5b4276d&g=10eab6008d5642cf42abd2aa41f847cb&id=6a9a10dd92ce7c01836a5698&taste=1&supportDLTaste=0&mode=1&tr=manual&s=bc1b79eb7c886160b8dad34742bc6469"
         try {
@@ -329,4 +457,7 @@ fun main(args: Array<String>) {
     }
 
     p("全部测试通过 ✅")
+    // 模拟服务器的主线程不是守护线程，不关掉的话 JVM 不会退出
+    servers.forEach { runCatching { it.stop(0) } }
+    kotlin.system.exitProcess(0)
 }

@@ -5,24 +5,48 @@ var { crc32 } = require("../../utils/xz.js");
 var sha256 = require("../../vendor/sha256.js");
 
 // wx.request 版 Range 客户端（与 Node 测试同一接口）
-function wxRange(url, start, endIncl) {
-  return new Promise(function (resolve, reject) {
-    wx.request({
-      url: url,
-      header: { Range: "bytes=" + start + "-" + endIncl },
-      responseType: "arraybuffer",
-      success: function (res) {
-        if (res.statusCode !== 206) {
-          reject(new Error("该服务器不支持断点续传 (HTTP " + res.statusCode + ")，无法在线提取"));
-          return;
-        }
-        var cr = null;
-        for (var k in res.header) if (k.toLowerCase() === "content-range") cr = res.header[k];
-        var total = null;
-        if (cr) { var m = /\/(\d+)\s*$/.exec(cr); if (m) total = parseInt(m[1]); }
-        resolve({ buf: new Uint8Array(res.data), total: total });
-      },
-      fail: function (e) { reject(new Error(e.errMsg || "网络请求失败")); }
+// 七牛等 CDN 按 IP 限流（约 1 次/秒）：遇 429/503 自动放慢后续请求并重试
+var wxThrottle = { until: 0 };
+function wxBackoff(attempt) {
+  wxThrottle.until = Date.now() + 1200;
+  return new Promise(function (res) { setTimeout(res, 1200 * attempt); });
+}
+function wxWaitTurn() {
+  var d = wxThrottle.until - Date.now();
+  return d > 0 ? new Promise(function (res) { setTimeout(res, d); }) : Promise.resolve();
+}
+
+function wxRange(url, start, endIncl, attempt) {
+  attempt = attempt || 0;
+  return wxWaitTurn().then(function () {
+    return new Promise(function (resolve, reject) {
+      wx.request({
+        url: url,
+        header: { Range: "bytes=" + start + "-" + endIncl },
+        responseType: "arraybuffer",
+        success: function (res) {
+          if (res.statusCode === 429 || res.statusCode === 503) {
+            if (attempt < 4) {
+              wxBackoff(attempt + 1).then(function () {
+                wxRange(url, start, endIncl, attempt + 1).then(resolve, reject);
+              });
+              return;
+            }
+            reject(new Error("服务器限流(HTTP " + res.statusCode + ")，同一网络请求过于频繁，请稍后重试"));
+            return;
+          }
+          if (res.statusCode !== 206) {
+            reject(new Error("该服务器不支持断点续传 (HTTP " + res.statusCode + ")，无法在线提取"));
+            return;
+          }
+          var cr = null;
+          for (var k in res.header) if (k.toLowerCase() === "content-range") cr = res.header[k];
+          var total = null;
+          if (cr) { var m = /\/(\d+)\s*$/.exec(cr); if (m) total = parseInt(m[1]); }
+          resolve({ buf: new Uint8Array(res.data), total: total });
+        },
+        fail: function (e) { reject(new Error(e.errMsg || "网络请求失败")); }
+      });
     });
   });
 }

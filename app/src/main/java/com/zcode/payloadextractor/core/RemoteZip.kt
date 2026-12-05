@@ -1,23 +1,26 @@
 package com.zcode.payloadextractor.core
 
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
 
 /**
- * 通过 HTTP Range 请求在线读取远程 ZIP：
- * - open(): 下载文件尾部解析 EOCD/ZIP64 中央目录，列出全部条目
+ * 解析一个可按字节区间读取的 ZIP（或脱离 OTA 包的裸 payload.bin）：
+ * - open(): 读取文件尾部解析 EOCD/ZIP64 中央目录，列出全部条目
  * - readRange()/readEntryBytes(): 按字节区间读取
  * - streamEntry(): 流式读取条目内容（deflate 自动解压），支持进度回调
+ *
+ * 数据来源是 [RangeSource]：在线是 HTTP Range，本地是文件，解析逻辑对两者一视同仁。
  */
-class RemoteZip(val url: String) {
+class RemoteZip(val url: String, private val src: RangeSource) : Closeable {
+
+    constructor(url: String) : this(url, HttpRangeSource(url))
 
     class Entry(
         val name: String, val method: Int, val csize: Long,
@@ -27,73 +30,54 @@ class RemoteZip(val url: String) {
         override fun toString() = name
     }
 
-    var totalSize = -1L
-        private set
+    val totalSize: Long get() = src.size
 
     private val entries = ArrayList<Entry>()
 
+    // 条目名 -> 数据区偏移。每取一次都要多读一个本地文件头（在线就是一次请求），
+    // 限流的 CDN（魅族等）下能省下不少请求。
+    private val dataOffsets = HashMap<String, Long>()
+
+    // 整个数据源就是一个 payload.bin（不在 zip 里）
+    private var barePayload = false
+
     fun listEntries(): List<Entry> = entries
 
-    private fun conn(): HttpURLConnection {
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 20000
-        c.readTimeout = 120000
-        c.instanceFollowRedirects = true
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) PayloadExtractor/1.0")
-        return c
+    override fun close() {
+        runCatching { src.close() }
     }
 
-    private fun streamRange(start: Long, endIncl: Long): InputStream {
-        val c = conn()
-        c.setRequestProperty("Range", "bytes=$start-$endIncl")
-        c.connect()
-        if (c.responseCode != 206) {
-            val code = try { c.responseCode } catch (_: Exception) { -1 }
-            c.disconnect()
-            throw IOException("服务器不支持 Range 分段下载 (HTTP $code)")
-        }
-        if (totalSize < 0) {
-            c.getHeaderField("Content-Range")?.let {
-                totalSize = it.substringAfterLast('/').toLongOrNull() ?: -1L
-            }
-        }
-        return c.inputStream
-    }
+    fun readRange(start: Long, endIncl: Long, checkCancel: () -> Unit = {}): ByteArray =
+        src.readRange(start, endIncl, checkCancel)
 
-    fun readRange(start: Long, endIncl: Long, checkCancel: () -> Unit = {}): ByteArray {
-        streamRange(start, endIncl).use { ins ->
-            val expect = endIncl - start + 1
-            val out = ByteArrayOutputStream(expect.toInt().coerceAtLeast(64))
-            val buf = ByteArray(BUF)
-            while (true) {
-                checkCancel()
-                val n = ins.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
-            }
-            if (out.size().toLong() != expect)
-                throw IOException("分段下载数据不完整: 期望 $expect 实际 ${out.size()}")
-            return out.toByteArray()
-        }
-    }
+    private fun streamRange(start: Long, endIncl: Long): InputStream =
+        src.openStream(start, endIncl)
 
-    /** 解析中央目录。 */
+    private class NotAZipException(msg: String) : IOException(msg)
+
     fun open() {
-        // 1. 探测: 服务器是否支持 Range
-        val probe = conn()
-        probe.setRequestProperty("Range", "bytes=0-0")
-        probe.connect()
-        if (probe.responseCode != 206) {
-            val code = try { probe.responseCode } catch (_: Exception) { -1 }
-            probe.disconnect()
-            throw IOException("该服务器不支持断点续传(HTTP $code)，无法在线提取")
+        try {
+            openZip()
+        } catch (e: NotAZipException) {
+            // 不是 zip：看看是不是脱离 OTA 包的裸 payload.bin
+            val head = try {
+                if (totalSize < 24) throw e
+                readRange(0, 23)
+            } catch (_: Exception) {
+                throw e
+            }
+            val isPayload = head[0] == 'C'.code.toByte() && head[1] == 'r'.code.toByte() &&
+                head[2] == 'A'.code.toByte() && head[3] == 'U'.code.toByte()
+            if (!isPayload) throw e
+            initBare("payload.bin")
         }
-        val cr = probe.getHeaderField("Content-Range")
-            ?: throw IOException("响应缺少 Content-Range 头")
-        totalSize = cr.substringAfterLast('/').toLongOrNull()
-            ?: throw IOException("无法解析文件大小: $cr")
-        try { probe.inputStream.close() } catch (_: Exception) {}
-        probe.disconnect()
+    }
+
+    private fun openZip() {
+        // 1. 探测: 服务器是否支持 Range（HttpRangeSource 内含 429 限流重试与 403 补 Referer）
+        val probe = streamRange(0, 0)
+        try { probe.close() } catch (_: Exception) {}
+        if (totalSize < 0) throw IOException("响应缺少 Content-Range 头")
         if (totalSize < 64) throw IOException("文件太小，不是有效的 zip")
 
         // 2. 尾部找 EOCD (含 ZIP64)
@@ -106,7 +90,7 @@ class RemoteZip(val url: String) {
             if (sigAt(tail, i, SIG_EOCD)) { eocdPos = i; break }
             i--
         }
-        if (eocdPos < 0) throw IOException("未找到 ZIP 目录(EOCD)，可能不是 zip 文件")
+        if (eocdPos < 0) throw NotAZipException("未找到 ZIP 目录(EOCD)，可能不是 zip 文件")
 
         val eb = ByteBuffer.wrap(tail, eocdPos + 4, 18).order(ByteOrder.LITTLE_ENDIAN)
         eb.short; eb.short; eb.short
@@ -122,7 +106,7 @@ class RemoteZip(val url: String) {
                 if (sigAt(tail, j, SIG_ZIP64_LOC)) { locPos = j; break }
                 j--
             }
-            if (locPos < 0) throw IOException("ZIP64 定位器未找到")
+            if (locPos < 0) throw NotAZipException("ZIP64 定位器未找到")
             val z64Off = ByteBuffer.wrap(tail, locPos + 8, 8)
                 .order(ByteOrder.LITTLE_ENDIAN).long
             val z = readRange(z64Off, z64Off + 55)
@@ -131,7 +115,7 @@ class RemoteZip(val url: String) {
             cdOff = ByteBuffer.wrap(z, 48, 8).order(ByteOrder.LITTLE_ENDIAN).long
         }
 
-        // 3. 下载中央目录并解析条目
+        // 3. 读取中央目录并解析条目
         val cd = readRange(cdOff, cdOff + cdSize - 1)
         var p = 0
         while (p + 46 <= cd.size && sigAt(cd, p, SIG_CDH)) {
@@ -183,14 +167,24 @@ class RemoteZip(val url: String) {
         if (entries.isEmpty()) throw IOException("ZIP 目录中没有条目")
     }
 
+    private fun initBare(name: String) {
+        entries.clear()
+        entries.add(Entry(name, 0, totalSize, totalSize, 0))
+        dataOffsets[name] = 0L
+        barePayload = true
+    }
+
     /** 条目数据区在 zip 中的绝对偏移（需要再读一次本地文件头）。 */
     fun dataOffset(e: Entry): Long {
-        val lh = readRange(e.lho, e.lho + 29)
-        if (!sigAt(lh, 0, SIG_LFH)) throw IOException("本地文件头校验失败: ${e.name}")
-        val nb = ByteBuffer.wrap(lh, 26, 4).order(ByteOrder.LITTLE_ENDIAN)
-        val nlen = nb.short.toInt() and 0xffff
-        val elen = nb.short.toInt() and 0xffff
-        return e.lho + 30 + nlen + elen
+        if (barePayload) return 0
+        return dataOffsets.getOrPut(e.name) {
+            val lh = readRange(e.lho, e.lho + 29)
+            if (!sigAt(lh, 0, SIG_LFH)) throw IOException("本地文件头校验失败: ${e.name}")
+            val nb = ByteBuffer.wrap(lh, 26, 4).order(ByteOrder.LITTLE_ENDIAN)
+            val nlen = nb.short.toInt() and 0xffff
+            val elen = nb.short.toInt() and 0xffff
+            e.lho + 30 + nlen + elen
+        }
     }
 
     /** 读取条目内部 [off, off+len) 的一段数据（解压后的）。payload.bin manifest 用。 */
@@ -285,6 +279,13 @@ class RemoteZip(val url: String) {
         private const val SIG_LFH = 0x04034b50
         private const val SIG_ZIP64_LOC = 0x07064b50
         private const val SIG_ZIP64_EOCD = 0x06064b50
+
+        /** 用任意可随机访问的数据源解析（本地解包用）。 */
+        fun of(name: String, src: RangeSource): RemoteZip = RemoteZip(name, src)
+
+        /** 整个数据源就是一个 payload.bin（不在 zip 里），不需要再调用 open()。 */
+        fun ofPayload(name: String, src: RangeSource): RemoteZip =
+            RemoteZip(name, src).also { it.initBare(name) }
 
         private fun sigAt(b: ByteArray, p: Int, sig: Int): Boolean =
             p + 4 <= b.size &&

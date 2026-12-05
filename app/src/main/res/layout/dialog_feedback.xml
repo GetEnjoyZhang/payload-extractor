@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 「反馈」弹窗：问题描述由用户填写，下方实时预览将要提交/复制的完整报告 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingLeft="20dp"
+    android:paddingTop="8dp"
+    android:paddingRight="20dp">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/feedback_hint"
+        android:textColor="@color/hint"
+        android:textSize="12sp" />
+
+    <EditText
+        android:id="@+id/feedbackDesc"
+        android:layout_width="match_parent"
+        android:layout_height="92dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_input"
+        android:gravity="top|start"
+        android:hint="@string/feedback_desc_hint"
+        android:importantForAutofill="no"
+        android:inputType="textMultiLine|textCapSentences"
+        android:padding="10dp"
+        android:textColor="@color/on_bg"
+        android:textColorHint="@color/hint"
+        android:textSize="13sp" />
+
+        <CheckBox
+            android:id="@+id/feedbackUrl"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="@string/feedback_include_url"
+        android:textColor="@color/on_bg"
+        android:textSize="13sp" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="210dp"
+        android:layout_marginTop="4dp"
+        android:background="@drawable/bg_input">
+
+        <TextView
+            android:id="@+id/feedbackPreview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:padding="10dp"
+            android:textColor="@color/on_bg"
+            android:textIsSelectable="true"
+            android:textSize="11sp" />
+    </ScrollView>
+</LinearLayout>

@@ -270,7 +270,17 @@ bzip2.decompress = function (bits, size, len) {
         run = -1;
     }
     count = count;
+    // PATCH(PayloadExtractor): 解压后的块可以远大于 bufsize——bzip2 的 900k 上限作用于
+    // 游程编码之后的数据，长重复串解开后最多膨胀约 50 倍（实测魅族包单个块解出 2MiB，
+    // 原实现写满 900000 后静默丢弃）。输出缓冲按需翻倍增长。
     var output = new Uint8Array(bufsize);
+    function ensureOutput(extra) {
+        if (index + extra <= output.length) return;
+        var capacity = Math.max(output.length * 2, index + extra);
+        var grown = new Uint8Array(capacity);
+        grown.set(output.subarray(0, index));
+        output = grown;
+    }
     var copies, previous, outbyte;
     var index = 0;
     if (!len)
@@ -289,6 +299,7 @@ bzip2.decompress = function (bits, size, len) {
             copies = 1;
             outbyte = current;
         }
+        ensureOutput(copies);
         while (copies--) {
             //output += (String.fromCharCode(outbyte));
             output[index++] = outbyte;

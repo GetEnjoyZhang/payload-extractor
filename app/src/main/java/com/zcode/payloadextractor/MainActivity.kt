@@ -2,6 +2,7 @@ package com.zcode.payloadextractor
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.ContentValues
@@ -13,8 +14,10 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.inputmethod.EditorInfo
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -25,11 +28,13 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import com.zcode.payloadextractor.core.DynamicUrl
 import com.zcode.payloadextractor.core.Extractor
+import com.zcode.payloadextractor.core.FileRangeSource
 import com.zcode.payloadextractor.core.OperationCancelledException
 import com.zcode.payloadextractor.core.OutputImage
 import com.zcode.payloadextractor.core.PayloadReader
-import com.zcode.payloadextractor.core.DynamicUrl
+import com.zcode.payloadextractor.core.RangeSource
 import com.zcode.payloadextractor.core.RemoteZip
 import java.io.File
 import java.io.FileInputStream
@@ -66,6 +71,7 @@ class MainActivity : Activity() {
 
     private lateinit var urlEdit: EditText
     private lateinit var parseBtn: Button
+    private lateinit var localBtn: Button
     private lateinit var saveDirRow: TextView
     private lateinit var infoCard: View
     private lateinit var infoSize: TextView
@@ -81,6 +87,7 @@ class MainActivity : Activity() {
     private lateinit var imgOnly: CheckBox
     private lateinit var list: ListView
     private lateinit var settingsBtn: TextView
+    private lateinit var feedbackBtn: TextView
     private lateinit var statusText: TextView
 
     private var zip: RemoteZip? = null
@@ -89,6 +96,10 @@ class MainActivity : Activity() {
     private var payloadEntry: RemoteZip.Entry? = null
     private var currentUrl = ""
     private var mode = Mode.NONE
+
+    // 本地解包：当前数据来自所选文件时记录文件名；不可随机访问的文档会先复制到缓存
+    private var localFileName: String? = null
+    private var cacheCopy: File? = null
 
     private val states = ConcurrentHashMap<String, ItemState>()
     private var rows: List<Row> = emptyList()
@@ -103,6 +114,7 @@ class MainActivity : Activity() {
     private companion object {
         const val REQ_TREE = 101
         const val REQ_LEGACY_WRITE = 102
+        const val REQ_LOCAL = 103
     }
 
     /**
@@ -197,8 +209,30 @@ class MainActivity : Activity() {
     private fun outFile(name: String) =
         File(File(getExternalFilesDir(null), "extracted"), name)
 
-    private val urlFileName: String
-        get() = currentUrl.substringBefore('?').substringAfterLast('/').ifEmpty { "—" }
+    /** 信息卡里显示的来源文件名：本地文件用文件名，在线链接取 URL 末段。 */
+    private val sourceFileName: String
+        get() = localFileName
+            ?: currentUrl.substringBefore('?').substringAfterLast('/').ifEmpty { "—" }
+
+    /** 反馈里描述数据来源：只写域名，不写完整链接（完整链接是否附带由用户勾选）。 */
+    private fun describeSource() {
+        Feedback.source = localFileName?.let { "本地文件 $it" }
+            ?: "在线链接 " + currentUrl.substringAfter("://").substringBefore('/')
+    }
+
+    private fun versionLabel(): String = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (_: Exception) { "?" }
+
+    /** 未捕获的崩溃先记下来（供「反馈」使用），再交回系统默认处理。 */
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            Feedback.saveCrash(applicationContext, e)
+            prev?.uncaughtException(t, e)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -206,6 +240,7 @@ class MainActivity : Activity() {
 
         urlEdit = findViewById(R.id.urlEdit)
         parseBtn = findViewById(R.id.parseBtn)
+        localBtn = findViewById(R.id.localBtn)
         saveDirRow = findViewById(R.id.saveDirRow)
         infoCard = findViewById(R.id.infoCard)
         infoSize = findViewById(R.id.infoSize)
@@ -222,10 +257,13 @@ class MainActivity : Activity() {
         list = findViewById(R.id.list)
         statusText = findViewById(R.id.statusText)
         settingsBtn = findViewById(R.id.settingsBtn)
-        list.emptyView = findViewById(R.id.emptyText)
-
+        feedbackBtn = findViewById(R.id.feedbackBtn)
+        // 空列表提示在加载第一个数据源之后再挂上，否则一打开就显示“无匹配项”
         adapter = RowAdapter { rows }
         list.adapter = adapter
+
+        installCrashLogger()
+        Feedback.record("启动 v${versionLabel()}")
 
         try {
             val cm = getSystemService(ClipboardManager::class.java)
@@ -235,8 +273,16 @@ class MainActivity : Activity() {
             }
         } catch (_: Exception) {}
 
-        parseBtn.setOnClickListener { startParse() }
+        parseBtn.setOnClickListener { if (busy) requestCancel() else startParse() }
+        localBtn.setOnClickListener { pickLocalFile() }
+        // 键盘上的“前往”直接开始解析
+        urlEdit.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO && !busy) {
+                parseBtn.performClick(); true
+            } else false
+        }
         settingsBtn.setOnClickListener { showAbout() }
+        feedbackBtn.setOnClickListener { showFeedback() }
         backBtn.setOnClickListener {
             mode = Mode.ENTRIES
             backBtn.visibility = View.GONE
@@ -288,6 +334,10 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_LOCAL) {
+            if (resultCode == RESULT_OK) data?.data?.let { startLocal(it) }
+            return
+        }
         if (requestCode == REQ_TREE && resultCode == RESULT_OK) {
             val u = data?.data ?: return
             try {
@@ -407,6 +457,29 @@ class MainActivity : Activity() {
 
     // ---------------- 解析 ----------------
 
+    private fun beginParseUi() {
+        busy = true
+        cancelFlag.set(false)
+        parseBtn.isEnabled = false
+        parseBtn.text = "解析中…"
+        localBtn.isEnabled = false
+    }
+
+    private fun endParseUi() {
+        busy = false
+        parseBtn.isEnabled = true
+        parseBtn.text = getString(R.string.parse)
+        localBtn.isEnabled = true
+    }
+
+    /** 释放上一个数据源（本地文件的句柄 / 缓存副本）。 */
+    private fun releaseSource() {
+        zip?.close()
+        zip = null
+        cacheCopy?.delete()
+        cacheCopy = null
+    }
+
     private fun startParse() {
         if (busy) return
         val url = urlEdit.text.toString().trim()
@@ -414,65 +487,212 @@ class MainActivity : Activity() {
             statusText.text = "请输入有效的 http/https 链接"
             return
         }
-        busy = true
-        cancelFlag.set(false)
-        parseBtn.isEnabled = false
-        parseBtn.text = "解析中…"
+        beginParseUi()
         statusText.text = getString(R.string.parsing)
         thread {
+            var z: RemoteZip? = null
+            var autoParse = false
             try {
                 var realUrl = url
                 if (DynamicUrl.isDynamic(url)) {
-                    ui { statusText.text = "检测到 OPPO/一加动态链接，换取真实下载地址…" }
+                    ui { statusText.text = "检测到厂商下载入口链接，换取真实下载地址…" }
                     realUrl = try {
                         DynamicUrl.resolve(url)
                     } catch (e: Exception) {
                         throw RuntimeException("动态链接换址失败：${e.message}")
                     }
                 }
-                val z = RemoteZip(realUrl)
-                z.open()
-                zip = z
-                entries = z.listEntries()
-                var device = ""
-                entries.firstOrNull { it.name == "META-INF/com/android/metadata" }?.let { me ->
-                    try {
-                        val txt = String(z.readEntryBytes(me, 0, me.usize.toInt().coerceAtMost(65536)) {
-                            if (cancelFlag.get()) throw OperationCancelledException()
-                        })
-                        for (line in txt.lines()) {
-                            val i = line.indexOf('=')
-                            if (i > 0 && line.substring(0, i) == "pre-device") device = line.substring(i + 1)
-                        }
-                    } catch (_: Exception) {}
-                }
-                currentUrl = realUrl
-                ui {
-                    infoCard.visibility = View.VISIBLE
-                    listHeader.visibility = View.VISIBLE
-                    searchRow.visibility = View.VISIBLE
-                    backBtn.visibility = View.GONE
-                    infoSize.text = mb(z.totalSize)
-                    infoEntries.text = "${entries.size}"
-                    infoDevice.text = device.ifEmpty { "—" }
-                    deviceCol.visibility = if (device.isEmpty()) View.INVISIBLE else View.VISIBLE
-                    infoFilename.text = urlFileName
-                    mode = Mode.ENTRIES
-                    refreshRows()
-                    statusText.text = getString(R.string.save_path_hint)
-                    // 含 payload.bin 时自动解析并进入分区视图
-                    if (entries.any { it.name.endsWith("payload.bin") }) parsePayload()
-                }
+                val opened = RemoteZip(realUrl)
+                z = opened
+                opened.open()
+                autoParse = adoptSource(opened, realUrl, null)
+            } catch (e: OperationCancelledException) {
+                z?.close()
+                ui { statusText.text = "已取消" }
             } catch (e: Exception) {
+                z?.close()
+                Feedback.recordError("解析", e)
                 ui { statusText.text = "解析失败：${e.message}" }
             } finally {
+                // 自动进入分区视图必须等 busy 解除之后再触发，否则会被 parsePayload 的忙判断拦掉
                 ui {
-                    busy = false
-                    parseBtn.isEnabled = true
-                    parseBtn.text = getString(R.string.parse)
+                    endParseUi()
+                    if (autoParse) parsePayload()
                 }
             }
         }
+    }
+
+    /** 选择手机上的 OTA zip 或 payload.bin（本地解包，不消耗流量）。 */
+    private fun pickLocalFile() {
+        if (busy) { toast("有任务进行中"); return }
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES, arrayOf(
+                        "application/zip", "application/x-zip-compressed", "application/octet-stream",
+                        "application/x-binary", "binary/octet-stream"
+                    )
+                )
+            }
+            startActivityForResult(intent, REQ_LOCAL)
+        } catch (e: Exception) {
+            toast("无法打开文件选择器: ${e.message}")
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String =
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "payload.bin"
+
+    private fun startLocal(uri: Uri) {
+        if (busy) return
+        beginParseUi()
+        statusText.text = "正在读取本地文件…"
+        thread {
+            var src: RangeSource? = null
+            var autoParse = false
+            try {
+                val name = queryDisplayName(uri)
+                src = openLocalSource(uri) { msg -> ui { statusText.text = msg } }
+                val z = RemoteZip.of(name, src)
+                z.open()
+                autoParse = adoptSource(z, "", name)
+            } catch (e: OperationCancelledException) {
+                src?.close()
+                discardCacheCopy()
+                ui { statusText.text = "已取消" }
+            } catch (e: Exception) {
+                src?.close()
+                discardCacheCopy()
+                Feedback.recordError("本地解包", e)
+                ui { statusText.text = "读取本地文件失败：${e.message}" }
+            } finally {
+                ui {
+                    endParseUi()
+                    if (autoParse) parsePayload()
+                }
+            }
+        }
+    }
+
+    private fun discardCacheCopy() {
+        cacheCopy?.delete()
+        cacheCopy = null
+    }
+
+    /**
+     * 把所选文档打开成可随机访问的数据源。云盘等提供方给出的可能是不可定位的管道，
+     * 这时先完整复制到应用缓存（会在状态栏提示进度）。
+     */
+    private fun openLocalSource(uri: Uri, onProgress: (String) -> Unit): RangeSource {
+        val pfd = contentResolver.openFileDescriptor(uri, "r") ?: throw IOException("无法打开所选文件")
+        val fis = FileInputStream(pfd.fileDescriptor)
+        val ch = fis.channel
+        // 管道类型的 fd 报告的大小可能是 0 或缓冲区字节数，用能否定位来区分
+        val size = try {
+            ch.size().also { ch.position(0) }
+        } catch (_: IOException) {
+            -1L
+        }
+        if (size > 0) {
+            return FileRangeSource(ch, size) {
+                runCatching { fis.close() }
+                runCatching { pfd.close() }
+            }
+        }
+        runCatching { fis.close() }
+        runCatching { pfd.close() }
+        if (size == 0L) throw IOException("所选文件是空的")
+
+        val dir = cacheDir ?: throw IOException("缓存目录不可用")
+        val tmp = File(dir, "local_copy.bin")
+        tmp.delete()
+        cacheCopy = tmp
+        try {
+            val ins = contentResolver.openInputStream(uri) ?: throw IOException("无法读取所选文件")
+            ins.use { input ->
+                FileOutputStream(tmp).use { os ->
+                    val buf = ByteArray(1 shl 20)
+                    var copied = 0L
+                    var lastUi = 0L
+                    onProgress("该文件需要先复制到手机缓存…")
+                    while (true) {
+                        checkCancel()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        os.write(buf, 0, n)
+                        copied += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi > 300) {
+                            lastUi = now
+                            onProgress("正在复制到缓存 ${mb(copied)}…")
+                        }
+                    }
+                }
+            }
+            if (tmp.length() == 0L) throw IOException("所选文件是空的")
+        } catch (e: Exception) {
+            discardCacheCopy()
+            throw e
+        }
+        val f2 = FileInputStream(tmp)
+        return FileRangeSource(f2.channel, tmp.length()) { runCatching { f2.close() } }
+    }
+
+    /**
+     * 新数据源解析成功：接管为当前 zip 并刷新界面（在线与本地共用）。
+     * 返回值表示包里是否含 payload.bin（调用方据此在忙状态解除后自动进入分区视图）。
+     */
+    private fun adoptSource(z: RemoteZip, url: String, localName: String?): Boolean {
+        val list0 = z.listEntries()
+        var device = ""
+        list0.firstOrNull { it.name == "META-INF/com/android/metadata" }?.let { me ->
+            try {
+                val txt = String(z.readEntryBytes(me, 0, me.usize.toInt().coerceAtMost(65536)) {
+                    if (cancelFlag.get()) throw OperationCancelledException()
+                })
+                for (line in txt.lines()) {
+                    val i = line.indexOf('=')
+                    if (i > 0 && line.substring(0, i) == "pre-device") device = line.substring(i + 1)
+                }
+            } catch (_: Exception) {}
+        }
+        releaseSource()
+        zip = z
+        entries = list0
+        mf = null
+        payloadEntry = null
+        states.clear()
+        currentUrl = url
+        localFileName = localName
+        describeSource()
+        Feedback.record("解析成功：${entries.size} 个条目")
+        ui {
+            list.emptyView = findViewById(R.id.emptyText)
+            infoCard.visibility = View.VISIBLE
+            listHeader.visibility = View.VISIBLE
+            searchRow.visibility = View.VISIBLE
+            backBtn.visibility = View.GONE
+            infoSize.text = mb(z.totalSize)
+            infoEntries.text = "${entries.size}"
+            infoDevice.text = device.ifEmpty { "—" }
+            deviceCol.visibility = if (device.isEmpty()) View.INVISIBLE else View.VISIBLE
+            infoFilename.text = sourceFileName
+            // 新来源从头开始：清掉上一个包留下的搜索词，否则可能一进来就是「无匹配项」
+            searchEdit.setText("")
+            mode = Mode.ENTRIES
+            refreshRows()
+            statusText.text = getString(R.string.save_path_hint)
+        }
+        return entries.any { it.name.endsWith("payload.bin") }
     }
 
     private fun parsePayload() {
@@ -497,6 +717,7 @@ class MainActivity : Activity() {
                     statusText.text = "manifest 解析成功：${m.partitions.size} 个分区，block=${m.blockSize}"
                 }
             } catch (e: Exception) {
+                Feedback.recordError("分区解析", e)
                 ui { statusText.text = "payload 解析失败：${e.message}" }
             } finally {
                 ui { busy = false }
@@ -609,26 +830,60 @@ class MainActivity : Activity() {
 
     // ---------------- 提取 ----------------
 
+    /** 提取任务进行中，“解析”按钮变为“取消任务”。 */
     private fun beginTask() {
         busy = true
         cancelFlag.set(false)
-        parseBtn.isEnabled = false
+        parseBtn.isEnabled = true
+        parseBtn.text = getString(R.string.cancel_task)
         extractAllBtn.isEnabled = false
         adapter.notifyDataSetChanged()
     }
 
-    private fun endTask() {
+    /** [status] 为任务结束后的状态栏文案；没给且是被取消的，则提示未完成的项没有保存。 */
+    private fun endTask(status: String? = null) {
         busy = false
+        val cancelled = cancelFlag.get()
         cancelFlag.set(false)
         ui {
-            parseBtn.isEnabled = true
+            parseBtn.text = getString(R.string.parse)
             extractAllBtn.isEnabled = true
+            statusText.text = status ?: if (cancelled) "已取消，未完成的项不会保存文件" else statusText.text
             adapter.notifyDataSetChanged()
+        }
+    }
+
+    private fun requestCancel() {
+        if (!cancelFlag.get()) {
+            cancelFlag.set(true)
+            statusText.text = "正在取消…"
         }
     }
 
     private fun checkCancel() {
         if (cancelFlag.get()) throw OperationCancelledException()
+    }
+
+    /** 条目对应的输出文件名：分区 → 名称.img，zip 条目 → 条目自己的文件名。 */
+    private fun outputName(key: String): String =
+        if (key.startsWith("entry:")) key.removePrefix("entry:").substringAfterLast('/')
+        else key.removePrefix("part:") + ".img"
+
+    /** 刷新列表；这一项还在进行中时，底部状态栏同步显示它的进度。 */
+    private fun refreshItem(key: String) {
+        ui {
+            adapter.notifyDataSetChanged()
+            val st = states[key]
+            if (st != null && st.active) {
+                statusText.text = buildString {
+                    append("正在提取 ").append(outputName(key))
+                    append("  ").append(mb(st.cur)).append(" / ").append(mb(st.total))
+                    if (st.pct >= 0) append("  ·  ").append(st.pct).append('%')
+                    if (st.speed > 0.05) append("  ·  ").append("%.1f MB/s".format(st.speed))
+                    if (st.msg.isNotEmpty()) append("  ·  ").append(st.msg)
+                }
+            }
+        }
     }
 
     private fun updateProgress(key: String, cur: Long, total: Long) {
@@ -648,7 +903,7 @@ class MainActivity : Activity() {
         val n = System.currentTimeMillis()
         if (n - lastNotify > 250) {
             lastNotify = n
-            ui { adapter.notifyDataSetChanged() }
+            refreshItem(key)
         }
     }
 
@@ -658,21 +913,20 @@ class MainActivity : Activity() {
         st.active = true; st.done = false; st.failed = false
         st.pct = -1; st.cur = 0; st.total = 0; st.speed = 0.0; st.lastTm = 0
         st.msg = ""
-        ui { adapter.notifyDataSetChanged() }
-        val name = if (key.startsWith("entry:")) key.removePrefix("entry:").substringAfterLast('/')
-        else key.removePrefix("part:") + ".img"
+        val name = outputName(key)
+        refreshItem(key)
 
         var attempt = 0
         while (attempt < 2) {
             attempt++
             if (attempt == 2) {
                 st.msg = "校验失败，正在重新提取…"
-                ui { adapter.notifyDataSetChanged() }
+                refreshItem(key)
             }
             val target = openOutput(name)
             if (target == null || target.sink == null) {
                 st.active = false; st.failed = true; st.msg = "无法创建输出文件"
-                ui { adapter.notifyDataSetChanged() }
+                ui { statusText.text = "无法为 $name 创建输出文件"; adapter.notifyDataSetChanged() }
                 return null
             }
             try {
@@ -686,12 +940,12 @@ class MainActivity : Activity() {
                 }
                 runCatching { target.sink?.close() }
                 st.msg = "校验中…"
-                ui { adapter.notifyDataSetChanged() }
+                refreshItem(key)
                 when (verifyOutput(key, target)) {
                     true, null -> {
                         if (target.tempFile != null) {
                             st.msg = "正在保存到 Download…"
-                            ui { adapter.notifyDataSetChanged() }
+                            refreshItem(key)
                             target.publish()
                             target.tempFile?.delete()
                         }
@@ -709,12 +963,13 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 target.discard()
                 st.active = false; st.failed = true; st.msg = e.message ?: "失败"
-                ui { adapter.notifyDataSetChanged() }
+                Feedback.recordError("提取 $name", e)
+                ui { statusText.text = "提取 $name 失败：${e.message}"; adapter.notifyDataSetChanged() }
                 return null
             }
         }
         st.active = false; st.failed = true; st.msg = "校验失败（已自动重试）"
-        ui { adapter.notifyDataSetChanged() }
+        ui { statusText.text = "提取 $name 失败：校验失败（已自动重试）"; adapter.notifyDataSetChanged() }
         return null
     }
 
@@ -723,7 +978,7 @@ class MainActivity : Activity() {
         beginTask()
         thread {
             val ref = runItem(key)
-            endTask()
+            endTask(ref?.let { "已保存到 ${describeLocation(it)}" })
             if (ref != null) ui { showDoneDialog(ref) }
         }
     }
@@ -755,18 +1010,41 @@ class MainActivity : Activity() {
                         if (cancelFlag.get()) break
                         if (runItem(k) != null) ok++ else fail++
                     }
-                    endTask()
-                    ui { toast("提取完成：成功 $ok 项" + (if (fail > 0) "，失败/取消 $fail 项" else "")) }
+                    val summary = "提取完成：成功 $ok 项" + (if (fail > 0) "，失败/取消 $fail 项" else "")
+                    endTask(if (cancelFlag.get()) null else summary)
+                    ui { toast(summary) }
                 }
             }
             .setNegativeButton(R.string.close, null)
             .show()
     }
 
+    /** 保存位置的可读写法：公共 Download 里的文件写成 Download/文件名，而不是一串 content:// 地址。 */
+    private fun describeLocation(ref: OutRef): String {
+        val uri = ref.uri
+        val file = ref.file
+        return when {
+            uri != null && uri.authority == MediaStore.AUTHORITY -> "${Environment.DIRECTORY_DOWNLOADS}/${ref.name}"
+            uri != null -> safPath(uri) ?: uri.toString()
+            file != null && file.parentFile?.name == Environment.DIRECTORY_DOWNLOADS ->
+                "${Environment.DIRECTORY_DOWNLOADS}/${ref.name}"
+            file != null -> file.absolutePath
+            else -> ref.name
+        }
+    }
+
+    /** SAF 文档 uri → 机身存储上的真实路径；不是外部存储文档时返回 null。 */
+    private fun safPath(uri: Uri): String? = try {
+        val id = DocumentsContract.getDocumentId(uri)
+        if (id.startsWith("primary:"))
+            Environment.getExternalStorageDirectory().absolutePath + "/" + id.substringAfter(':')
+        else null
+    } catch (_: Exception) { null }
+
     private fun showDoneDialog(ref: OutRef) {
         AlertDialog.Builder(this)
             .setTitle("提取完成（已校验）")
-            .setMessage("${ref.name}\n\n${ref.location}")
+            .setMessage("${ref.name}\n\n已保存到 ${describeLocation(ref)}")
             .setPositiveButton(R.string.share) { _, _ -> share(ref) }
             .setNegativeButton(R.string.close, null)
             .show()
@@ -774,14 +1052,11 @@ class MainActivity : Activity() {
 
     /** 右上角设置 → 关于本项目（含项目地址，可跳转浏览器）。 */
     private fun showAbout() {
-        val ver = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
-        } catch (_: Exception) { "?" }
         val url = getString(R.string.project_url)
         AlertDialog.Builder(this)
             .setTitle(getString(R.string.about_title))
             .setMessage(
-                getString(R.string.about_body).replace("\$v", ver) +
+                getString(R.string.about_body).replace("\$v", versionLabel()) +
                     "\n\n" + url
             )
             .setPositiveButton(R.string.open_project) { _, _ ->
@@ -789,6 +1064,56 @@ class MainActivity : Activity() {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                 } catch (e: Exception) {
                     toast("没有可打开链接的应用")
+                }
+            }
+            .setNegativeButton(R.string.close, null)
+            .show()
+    }
+
+    /**
+     * 右上角「反馈」：报告内容（版本 / 机型 / 数据来源 / 最近错误 / 上次崩溃）先完整展示给用户，
+     * 由用户选择带到 GitHub 新建 Issue，或复制走。App 自身不联网上传任何内容。
+     */
+    private fun showFeedback() {
+        val v = layoutInflater.inflate(R.layout.dialog_feedback, null)
+        val desc = v.findViewById<EditText>(R.id.feedbackDesc)
+        val withUrl = v.findViewById<CheckBox>(R.id.feedbackUrl)
+        val preview = v.findViewById<TextView>(R.id.feedbackPreview)
+        withUrl.isChecked = true
+        // 数据来自本地文件时没有链接可附带
+        withUrl.visibility = if (currentUrl.isBlank()) View.GONE else View.VISIBLE
+        fun refresh() {
+            preview.text = Feedback.report(this, desc.text.toString(), withUrl.isChecked, currentUrl)
+        }
+        desc.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { refresh() }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        withUrl.setOnCheckedChangeListener { _, _ -> refresh() }
+        refresh()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.feedback_title)
+            .setView(v)
+            .setPositiveButton(R.string.feedback_open) { _, _ ->
+                Feedback.clearCrash(this)
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW,
+                        Feedback.issueUrl(this, desc.text.toString(), withUrl.isChecked, currentUrl)))
+                } catch (e: Exception) {
+                    toast("没有可打开链接的应用")
+                }
+            }
+            .setNeutralButton(R.string.feedback_copy) { _, _ ->
+                Feedback.clearCrash(this)
+                try {
+                    getSystemService(ClipboardManager::class.java).setPrimaryClip(
+                        ClipData.newPlainText("Payload 提取反馈",
+                            Feedback.report(this, desc.text.toString(), withUrl.isChecked, currentUrl))
+                    )
+                    toast("已复制，可粘贴到 GitHub Issue")
+                } catch (e: Exception) {
+                    toast("复制失败")
                 }
             }
             .setNegativeButton(R.string.close, null)
@@ -803,5 +1128,10 @@ class MainActivity : Activity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(intent, "分享提取的文件"))
+    }
+
+    override fun onDestroy() {
+        if (!busy) releaseSource()
+        super.onDestroy()
     }
 }

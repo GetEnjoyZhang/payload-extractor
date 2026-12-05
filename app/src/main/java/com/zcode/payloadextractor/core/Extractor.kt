@@ -80,6 +80,7 @@ object Extractor {
         onProgress: (phase: String, cur: Long, total: Long) -> Unit,
         checkCancel: () -> Unit = {}
     ) {
+        onProgress("下载", 0, e.csize) // 先报总量，进度条一开始就能显示 "0 B / 总大小"
         zip.streamEntry(e, { c, _ -> onProgress("下载", c, e.csize) }, { ins ->
             var pos = 0L
             val buf = ByteArray(1 shl 16)
@@ -120,6 +121,7 @@ object Extractor {
             o.setLength(part.size)
             if (entry.randomAccess) {
                 // 按 op 分批 Range 下载（每批不超过 MAX_CHUNK），range 用 zip 绝对偏移
+                onProgress("下载+写入", 0, total)
                 var i = 0
                 var done = 0L
                 while (i < dataOps.size) {
@@ -139,6 +141,7 @@ object Extractor {
                 }
             } else {
                 // payload.bin 在 zip 里是 deflate 存储: 从头顺序流式解压，捕获所需窗口
+                onProgress("下载(流式)", 0, entry.csize) // 流式路径以整个条目的大小为进度总量
                 streamPartition(zip, entry, dataOps, o, mf.blockSize, onProgress, total, checkCancel)
             }
         }

@@ -37,13 +37,13 @@ function lzma2ScanSize(b) {
     var c = b[p];
     if (c === 0x00) return p + 1; // 终止块
     if ((c & 0x80) === 0) {
-      // 未压缩块: 控制字节 + 2B 大小 + 数据 + 2B 校验
-      var size = (((c & 0x1f) << 8) | b[p + 1]) + 1;
-      p += 3 + size + 2;
+      // 未压缩块(控制字节 0x01/0x02): 控制字节 + 2B 长度(实际长度-1) + 数据，之后没有 CRC
+      var size = ((b[p + 1] << 8) | b[p + 2]) + 1;
+      p += 3 + size;
     } else {
-      // LZMA 块: 5B 头 + 压缩数据
+      // LZMA 块: 5B 头 + 压缩数据（0x40 位表示后面跟 1 字节新属性）
       var packed = ((b[p + 3] << 8) | b[p + 4]) + 1;
-      p += 5 + packed;
+      p += ((c & 0x40) ? 6 : 5) + packed;
     }
   }
   throw new Error("LZMA2 流缺少终止符");

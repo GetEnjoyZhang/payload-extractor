@@ -79,4 +79,26 @@ function zipBytes(entries, deflate) {
   return Buffer.concat(parts);
 }
 
-module.exports = { buildSyntheticPayload: buildSyntheticPayload, zipBytes: zipBytes };
+// 用一组操作合成 payload.bin（新 schema）: ops = [{ type, dst: [起始块, 块数], data }]
+// data 是该操作的压缩数据（REPLACE_XZ / REPLACE_BZ 等），按出现顺序排进数据区。
+function buildOpsPayload(ops, partName) {
+  var pbVarint = function (v) { v = BigInt(v); var o = []; while (true) { if ((v & ~0x7fn) === 0n) { o.push(Number(v)); break; } o.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; } return Uint8Array.from(o); };
+  var fVar = function (n, v) { return Buffer.concat([Buffer.from(pbVarint((n << 3) | 0)), Buffer.from(pbVarint(v))]); };
+  var fBytes = function (n, b) { return Buffer.concat([Buffer.from(pbVarint((n << 3) | 2)), Buffer.from(pbVarint(b.length)), b]); };
+  var encOps = [], datas = [], off = 0;
+  ops.forEach(function (o) {
+    var parts = [fVar(1, o.type)];
+    if (o.data) { parts.push(fVar(2, off), fVar(3, o.data.length)); off += o.data.length; datas.push(o.data); }
+    parts.push(fBytes(6, Buffer.concat([fVar(1, o.dst[0]), fVar(2, o.dst[1])])));
+    encOps.push(fBytes(8, Buffer.concat(parts)));
+  });
+  var partition = Buffer.concat([fBytes(1, Buffer.from(partName || "boot"))].concat(encOps));
+  var manifest = Buffer.concat([fVar(3, 4096), fBytes(13, partition)]);
+  var head = Buffer.from("CrAU");
+  var ver = Buffer.alloc(8); ver.writeUInt32BE(0, 0); ver.writeUInt32BE(2, 4);
+  var ml = Buffer.alloc(8); ml.writeUInt32BE(0, 0); ml.writeUInt32BE(manifest.length, 4);
+  var ms = Buffer.alloc(4); ms.writeUInt32BE(0, 0);
+  return Buffer.concat([head, ver, ml, ms, manifest].concat(datas));
+}
+
+module.exports = { buildSyntheticPayload: buildSyntheticPayload, buildOpsPayload: buildOpsPayload, zipBytes: zipBytes };

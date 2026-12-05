@@ -1,0 +1,50 @@
+{
+ "t7": {
+  "file": "t7_bz_expand.bz2",
+  "compressed": 48,
+  "size": 2097152,
+  "sha256": "5647f05ec18958947d32874eeb788fa396a05d0bab7c1b71f112ceb7e9b31eee",
+  "kind": "bzip2"
+ },
+ "t8": {
+  "file": "t8_xz_uncompressed_chunk.xz",
+  "compressed": 94184,
+  "size": 131072,
+  "sha256": "393226825079f7364c08f116c416e9ecac7f1c4d1b415414ec4bbf89cee58a9a",
+  "chunks": [
+   "U 01",
+   "L c1",
+   "END"
+  ]
+ },
+ "t9": {
+  "file": "t9_xz_multichunk.xz",
+  "compressed": 157604,
+  "size": 307200,
+  "sha256": "9eefcab1ff89b3fa778c3bd303b315f604b9704956e95ed7daa9c09cbb1ab2ca",
+  "chunks": [
+   "L e1",
+   "L 81",
+   "L 81",
+   "END"
+  ]
+ },
+ "t10": {
+  "file": "t10_xz_multiblock.xz",
+  "compressed": 87432,
+  "size": 167936,
+  "sha256": "df41c273da750141489a9f648a168afa4e4793ac045599a22b85bad6441deb2d",
+  "blocks": 2
+ },
+ "t11": {
+  "file": "t11_xz_midstream_dictreset.xz",
+  "compressed": 87408,
+  "size": 167936,
+  "sha256": "df41c273da750141489a9f648a168afa4e4793ac045599a22b85bad6441deb2d",
+  "chunks": [
+   "L e1",
+   "L e1",
+   "END"
+  ]
+ }
+}

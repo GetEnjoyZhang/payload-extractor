@@ -999,9 +999,11 @@ var LZMA = (function () {
 
             this$static.compressedSize = lzma2_readUnsignedShort(this$static.decoder.m_RangeDecoder.Stream) + 1;
 
-            if (control >= 0xC0) {
-                this$static.needProps = false;
-
+            // PATCH(PayloadExtractor): 控制字节 0x40 位表示后面跟 1 字节新属性，0x20 位表示状态重置。
+            // 原实现在读取属性后不再做状态重置，于是 0xE0+ 的块（字典重置 + 状态重置 + 新属性，
+            // 多块 XZ 流每个块的开头都是这种）只有解码器全新初始化时才碰巧正确，第二个块起就会解错。
+            // 属性有默认值 (lc=3, lp=0, pb=2)，不再强制要求先出现带属性的块。
+            if (control & 0x40) {
                 // Decode props:
                 // decodeProps(this$static);
                 var val, lc, remainder, lp, pb;
@@ -1022,9 +1024,8 @@ var LZMA = (function () {
                     $SetLcLpPb(this$static.decoder, lc, lp, pb) == 0) {
                     return -1;
                 }
-            } else if (this$static.needProps) {
-                throw new Error("CorruptedInputException");
-            } else if (control >= 0xA0) {
+            }
+            if (control & 0x20) {
                 phi_lzma_reset(this$static.decoder);
             }
 
@@ -1088,8 +1089,10 @@ var LZMA = (function () {
         }
 
         var endPos = this$static.decoder.m_RangeDecoder.Stream.pos + this$static.compressedSize;
-        /*console.log("Before LZMA block, output pos is " + this$static.decoder.nowPos64[0] + 
-                    ", prev byte " + (this$static.decoder.prevByte & 0xFF) + ", Stream pos " + this$static.decoder.m_RangeDecoder.Stream.pos);*/
+        // PATCH(PayloadExtractor): LZMA2 块的结束条件是“本块已输出 == 块头声明的长度”。
+        // 原实现拿累计输出位置与本块长度比较（只有第一块碰巧成立），又先判输入是否读完，
+        // 块尾还留在范围解码缓冲里的符号没解完就结束了（实测魅族包的 init_boot 因此少 4095 字节）。
+        var out0 = lowBits_0(this$static.decoder.nowPos64);
 
         for (var i = 0; ; i++) {
             // known as .code(...) in the JAVA
@@ -1101,13 +1104,16 @@ var LZMA = (function () {
             this$static.inBytesProcessed = N1_longLit;
             this$static.outBytesProcessed = this$static.decoder.nowPos64;
 
-            if (this$static.decoder.m_RangeDecoder.Stream.pos >= endPos) {
+            if (this$static.lzma2) {
+                if (((lowBits_0(this$static.decoder.nowPos64) - out0) | 0) >= this$static.uncompressedSize) {
+                    break;
+                }
+                // 合法数据的压缩块不会被读过界，读过界说明流已损坏
+                if (this$static.decoder.m_RangeDecoder.Stream.pos > endPos) {
+                    throw new Error("corrupted input");
+                }
+            } else if (this$static.decoder.m_RangeDecoder.Stream.pos >= endPos) {
                 // console.log("break; endpos");
-                break;
-            }
-
-            if (!(this$static.lzma2) || eq(this$static.outBytesProcessed, fromInt(this$static.uncompressedSize))) {
-                // console.log("break; outbytes = uncompressedSize at i = " + i + ", due to " + this$static.outBytesProcessed[0] + " = " + this$static.uncompressedSize);
                 break;
             }
         }
@@ -3005,7 +3011,12 @@ var LZMA = (function () {
             this$static.d.lzma2 = true;
             this$static.d.chunker.lzma2 = true;
             while ($processChunk(this$static.d.chunker));
-            return decode($toByteArray(this$static.d.output));
+            // PATCH(PayloadExtractor): 同步接口直接返回原始字节。原实现经过 decode()，后者在内容
+            // 恰好是合法 UTF-8 文本时会把结果转成 JS 字符串，调用方按字节数组使用时非数字字符会变成 0。
+            var raw = $toByteArray(this$static.d.output);
+            var bytes = new Uint8Array(raw.length);
+            for (var bi = 0; bi < raw.length; bi++) bytes[bi] = raw[bi] & 255;
+            return bytes;
         }
 
         try {

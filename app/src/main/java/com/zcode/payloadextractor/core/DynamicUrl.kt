@@ -4,21 +4,34 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * OPPO / 一加 ColorOS 16 动态下载链接换址。
+ * 厂商“下载入口”链接换址为真实 zip 直链。
  *
- * 新版 OTA 链接形如:
+ * OPPO / 一加 ColorOS 16:
  *   component-ota-cn.allawntech.com/downloadCheck?c=..&p=..&g=..&id=..&s=..
- * 接口返回 JSON，body 内含真实 zip 直链；动态链接约 10~30 分钟过期且绑定生成设备。
+ *   接口返回 JSON，body 内含真实 zip 直链；动态链接约 10~30 分钟过期且绑定生成设备。
+ *
+ * 魅族 Flyme:
+ *   www.flyme.com/zh/download?key=..
+ *   返回 302，Location 里是带时效 auth_key 的 zip 直链（约 3 小时有效）。
+ *   每次分段请求都重新跳转会让请求数翻倍，所以先换址一次再走直链。
  */
 object DynamicUrl {
     private val HOST = Regex("allawntech|allawnfs|allawnos|coloros", RegexOption.IGNORE_CASE)
     private val PATH = Regex("/(downloadCheck|download)\\?")
     private val ZIP_URL = Regex("https?://[^\"\\s]+?\\.zip(\\?[^\"\\s]*)?", RegexOption.IGNORE_CASE)
+    private val FLYME_HOST = Regex("(^|\\.)flyme\\.(com|cn)/", RegexOption.IGNORE_CASE)
+    private val FLYME_PATH = Regex("/(zh/)?download\\?")
+    private const val USER_AGENT = "okhttp/4.9.3"
 
-    fun isDynamic(url: String): Boolean = HOST.containsMatchIn(url) && PATH.containsMatchIn(url)
+    private fun isFlyme(url: String): Boolean =
+        FLYME_HOST.containsMatchIn(url) && FLYME_PATH.containsMatchIn(url)
+
+    fun isDynamic(url: String): Boolean =
+        (HOST.containsMatchIn(url) && PATH.containsMatchIn(url)) || isFlyme(url)
 
     /** 返回真实 zip 直链；无效时抛异常。 */
     fun resolve(url: String): String {
+        if (isFlyme(url)) return followRedirect(url)
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 20000
         conn.readTimeout = 20000
@@ -49,5 +62,26 @@ object DynamicUrl {
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** 在服务端跟随 302 拿到最终直链（最多 5 跳）；没有跳转就原样返回。 */
+    private fun followRedirect(start: String): String {
+        var cur = start
+        repeat(5) {
+            val conn = URL(cur).openConnection() as HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 20000
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            try {
+                val code = conn.responseCode
+                val loc = conn.getHeaderField("Location")
+                if (code !in 300..399 || loc.isNullOrEmpty()) return cur
+                cur = URL(URL(cur), loc).toString()
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return cur
     }
 }

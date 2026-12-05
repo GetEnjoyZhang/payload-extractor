@@ -1,5 +1,6 @@
 // 小程序版核心逻辑 Node 测试
 // T1 合成payload(新schema) | T2 deflate条目+CRC | T3 增量包拒绝 | T4 真实一加包 | T5 真实小米包(REPLACE_XZ+SHA-256)
+// T7-T11 解码器回归夹具（合成数据, make_fixtures.py 生成）: BZ 输出缓冲上限 / XZ 未压缩块 / 多分块 / 多块流 / 块内字典重置
 // 运行: node test/core.test.js [real]
 var fs = require("fs");
 var path = require("path");
@@ -8,7 +9,8 @@ var payloadParser = require("../utils/payload.js");
 var ex = require("../utils/extractor.js");
 var { crc32 } = require("../utils/xz.js");
 var sha256 = require("../vendor/sha256.js");
-var { buildSyntheticPayload, zipBytes } = require("./builder.js");
+var { buildSyntheticPayload, buildOpsPayload, zipBytes } = require("./builder.js");
+var FIXTURES = require("./fixtures.json");
 
 var ONEPLUS = "https://gauss-opexcostmanual-cn.allawnfs.com/remove-d3ceef81c8c68c8e3cc6f730973a7405/component-ota/24/02/19/3cd19846753d45e2a3e6ad534620f81b.zip";
 var MIUI = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/V14.0.11.0.TLFCNXM/miui_DITING_V14.0.11.0.TLFCNXM_ce82686a6f_13.0.zip";
@@ -156,6 +158,47 @@ function main() {
         });
       });
     }); });
+
+  // T7-T11: 解码器回归夹具（魅族 21 Pro 的包实测暴露的问题，这里用合成数据固化）
+  // 每个夹具是一个 op 的压缩数据，塞进单操作 payload 后走完整的提取流程并比对 SHA-256
+  [
+    ["t7", "bzip2 单块解开后 2MiB（旧版输出缓冲写死 900000 字节会截断）"],
+    ["t8", "XZ: 未压缩块 + 紧随其后不带重置的 LZMA 块"],
+    ["t9", "XZ: 一个块里多个 LZMA2 分块"],
+    ["t10", "XZ: 双块流（xz -T 多线程产物的形态）"],
+    ["t11", "XZ: 同一个块内出现字典重置块"]
+  ].forEach(function (tc) {
+    chain = chain.then(function () {
+      var key = tc[0], fx = FIXTURES[key];
+      var payload = buildOpsPayload([{
+        type: fx.kind === "bzip2" ? 1 : 8,
+        dst: [0, fx.size / 4096],
+        data: fs.readFileSync(path.join(__dirname, fx.file))
+      }]);
+      return serve(zipBytes([{ name: "payload.bin", data: payload }], false), function (url) {
+        p("[" + key.toUpperCase() + "] " + tc[1]);
+        var z = new RemoteZip(url, fetchRange);
+        return z.open().then(function () {
+          var e = z.entries.find(function (x) { return x.name === "payload.bin"; });
+          return payloadParser.parse(function (off, len) { return z.readEntryBytes(e, off, len); }).then(function (mf) {
+            var part = mf.partitions[0];
+            if (part.size !== fx.size) throw new Error("分区大小不符: " + part.size + " != " + fx.size);
+            var out = path.join(__dirname, key + "_out.img");
+            var sink = fileSink(out);
+            return ex.extractPartition(z, e, mf, part, sink).then(function () {
+              sink.close();
+              var d = fs.readFileSync(out);
+              fs.unlinkSync(out);
+              var hex = sha256.create().update(d).hex();
+              if (d.length !== fx.size || hex !== fx.sha256)
+                throw new Error(key + " 解压结果不符: len=" + d.length + "/" + fx.size + " sha256=" + hex);
+              p("  ✓ " + fx.file + " 解压正确 (" + fx.size + " 字节, SHA-256 一致)");
+            }, function (err) { sink.close(); fs.unlinkSync(out); throw err; });
+          });
+        });
+      });
+    });
+  });
 
   if (includeReal) {
     // T4: 真实一加包

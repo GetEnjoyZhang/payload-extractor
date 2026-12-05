@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Payload 在线提取</string>
-    <string name="title">OTA 在线提取</string>
-    <string name="subtitle">远程 zip + payload.bin 按需 Range 提取，无需下载整包</string>
+    <string name="title">OTA 提取</string>
+    <string name="subtitle">在线按需提取，或直接解包本地 zip / payload.bin，无需下载整包</string>
     <string name="input_title">输入</string>
-    <string name="hint_url">粘贴 OTA 包 zip 的 URL (http/https)</string>
+    <string name="hint_url">粘贴 OTA 包 zip 的链接（http/https），厂商官网的下载入口链接也可以</string>
     <string name="parse">解析</string>
+    <string name="cancel_task">取消任务</string>
+    <string name="local_pick">本地文件</string>
     <string name="parsing">正在解析远程 ZIP 中央目录…</string>
     <string name="ota_info">OTA 信息</string>
     <string name="label_size">文件大小</string>
@@ -22,10 +24,17 @@
     <string name="done_ok">完成</string>
     <string name="share">分享</string>
     <string name="close">关闭</string>
-    <string name="save_path_hint">保存于 Android/data/com.zcode.payloadextractor/files/extracted/</string>
+    <string name="save_path_hint">解析完成 · 点击条目提取，默认保存到 Download</string>
     <string name="settings">设置</string>
     <string name="about_title">关于本项目</string>
-    <string name="about_body">Payload 在线提取 v\$v\n输入 OTA 包 zip 的 URL，远程解析 payload.bin，按需提取分区镜像，无需下载整包。\n\n增量包（含 MOVE/BSDIFF 等操作）需要底包，不支持在线重建。</string>
+    <string name="about_body">Payload 在线提取 v\$v\n输入 OTA 包 zip 的链接，在线解析 payload.bin，按需提取分区镜像，无需下载整包；也可以直接选择手机上的 zip / payload.bin 本地解包。\n\n增量包（含 MOVE/BSDIFF 等操作）需要底包，无法仅凭 OTA 包重建。</string>
     <string name="open_project">打开项目主页</string>
     <string name="project_url">https://github.com/GetEnjoyZhang/payload-extractor</string>
+    <string name="feedback">反馈</string>
+    <string name="feedback_title">反馈问题</string>
+    <string name="feedback_hint">下方是完整报告（版本、机型、最近错误）。App 不会自行上传，提交前可以先修改或删减。</string>
+    <string name="feedback_desc_hint">补充描述：做了什么、预期什么、实际发生了什么</string>
+    <string name="feedback_include_url">附带完整 OTA 链接（不需要可取消勾选）</string>
+    <string name="feedback_open">去 GitHub 提交</string>
+    <string name="feedback_copy">复制内容</string>
 </resources>
